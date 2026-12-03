@@ -36,6 +36,17 @@ BOLD_STROKE_DIVISOR = 36      # Smaller = thicker stroke (e.g., 32–42); 0 disa
 BOLD_EXTRA_STROKE = 1         # Extra px stroke (0 = none, 1 = bolder, 2 = heavy; keep small for loops)
 
 # ---------------------------------------------------------------------------
+# Quote Layout & Spacing Controls (Adjust here to fine-tune)
+# ---------------------------------------------------------------------------
+QUOTE_BOX = (215, 340 + OY, 650, 570)  # (x, y, width, height) inside frame
+QUOTE_BOX_PAD_X = 12                   # Inner horizontal margin inside QUOTE_BOX
+QUOTE_MAX_FONT_SIZE = 96               # Cap starting size for cleaner proportions
+QUOTE_MIN_FONT_SIZE = 22               # Floor font size when fitting long quotes
+QUOTE_LINE_HEIGHT_MULT = 1.68          # Generous spacing for Kannada matras & ottaksharas
+PREVENT_SINGLE_WORD_ORPHANS = True     # Avoid leaving 1 word alone on a wrapped line
+MIN_LAST_LINE_WORDS = 2                # Target minimum words on a wrapped trailing line
+
+# ---------------------------------------------------------------------------
 # Fixed Template Copy & Layout Coordinates
 # ---------------------------------------------------------------------------
 TITLE = "ನಿತ್ಯ ಸತ್ಯ"
@@ -46,7 +57,6 @@ ART_OPACITY = 1.0
 ART_CENTER = (540, 160)
 ART_HEIGHT = 300
 
-QUOTE_BOX = (210, 335 + OY, 660, 580)  # (x, y, width, height)
 AUTHOR_Y = 1094 + OY
 FOOTER_Y = 1160 + OY
 CENTER_X = W / 2
@@ -113,7 +123,6 @@ def get_stroke_width(requested_weight: int, true_bold: bool, font_size: int) -> 
     extra = max(0, BOLD_EXTRA_STROKE)
 
     if true_bold:
-        # Even with variable weight set, a subtle stroke keeps thin Kannada curves punchy
         return max(extra, scaled)
     return max(1 + extra, scaled + extra)
 
@@ -138,6 +147,36 @@ def measure_text_width(
     return float(bbox[2] - bbox[0])
 
 
+def _rebalance_orphans(
+    draw: ImageDraw.ImageDraw,
+    para_lines: list[str],
+    f: ImageFont.FreeTypeFont,
+    max_w: float,
+    stroke_w: int,
+) -> list[str]:
+    """
+    Pulls a word from the preceding line when a wrapped line ends with a single
+    short word, provided the earlier line still has enough words and fits `max_w`.
+    """
+    if not PREVENT_SINGLE_WORD_ORPHANS or len(para_lines) < 2:
+        return para_lines
+
+    lines = list(para_lines)
+    for idx in range(1, len(lines)):
+        curr_words = lines[idx].split()
+        prev_words = lines[idx - 1].split()
+        if len(curr_words) == 1 and len(prev_words) >= MIN_LAST_LINE_WORDS + 1:
+            candidate_prev = " ".join(prev_words[:-1])
+            candidate_curr = f"{prev_words[-1]} {lines[idx]}".strip()
+            if (
+                measure_text_width(draw, candidate_prev, f, stroke_w) <= max_w
+                and measure_text_width(draw, candidate_curr, f, stroke_w) <= max_w
+            ):
+                lines[idx - 1] = candidate_prev
+                lines[idx] = candidate_curr
+    return lines
+
+
 def wrap_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -145,25 +184,28 @@ def wrap_text(
     max_w: float,
     stroke_w: int = 0,
 ) -> list[str]:
-    """Word-wrap text using actual rendered bounding boxes (handles Kannada clusters safely)."""
-    lines: list[str] = []
+    """Word-wrap text using actual rendered bounding boxes and balance orphan words."""
+    all_lines: list[str] = []
     for para in text.split("\n"):
         words = para.split()
         if not words:
-            lines.append("")
+            all_lines.append("")
             continue
 
+        para_lines: list[str] = []
         current_line = ""
         for word in words:
             candidate = f"{current_line} {word}".strip()
             if measure_text_width(draw, candidate, f, stroke_w) <= max_w or not current_line:
                 current_line = candidate
             else:
-                lines.append(current_line)
+                para_lines.append(current_line)
                 current_line = word
         if current_line:
-            lines.append(current_line)
-    return lines
+            para_lines.append(current_line)
+
+        all_lines.extend(_rebalance_orphans(draw, para_lines, f, max_w, stroke_w))
+    return all_lines
 
 
 def draw_centered_text(
@@ -305,9 +347,10 @@ def make_image(quote: str) -> Image.Image:
     quote_marks(img)
     compass(img, 1008, FOOTER_Y)
 
-    # Auto-fitted Daily Quote
+    # Auto-fitted Daily Quote with generous spacing and balanced lines
     d = ImageDraw.Draw(img)
     bx, by, bw, bh = QUOTE_BOX
+    usable_w = max(120.0, bw - (2 * QUOTE_BOX_PAD_X))
     clean_quote = normalize_kannada(quote.strip())
 
     if clean_quote:
@@ -316,14 +359,14 @@ def make_image(quote: str) -> Image.Image:
         chosen_lh = 0.0
         chosen_sw = 0
 
-        for size in range(110, 20, -2):
+        for size in range(QUOTE_MAX_FONT_SIZE, QUOTE_MIN_FONT_SIZE - 1, -2):
             f, is_bold = load_font_with_bold(size, QUOTE_WEIGHT)
             sw = get_stroke_width(QUOTE_WEIGHT, is_bold, size)
-            lh = size * 1.60  # Extra breathing room for Kannada top/bottom matras
-            lines = wrap_text(d, clean_quote, f, bw, stroke_w=sw)
+            lh = size * QUOTE_LINE_HEIGHT_MULT
+            lines = wrap_text(d, clean_quote, f, usable_w, stroke_w=sw)
 
             widest = max((measure_text_width(d, ln, f, sw) for ln in lines), default=0)
-            if len(lines) * lh <= bh and widest <= bw:
+            if len(lines) * lh <= bh and widest <= usable_w:
                 chosen_font = f
                 chosen_lines = lines
                 chosen_lh = lh
@@ -331,10 +374,10 @@ def make_image(quote: str) -> Image.Image:
                 break
 
         if chosen_font is None:
-            chosen_font, is_bold = load_font_with_bold(22, QUOTE_WEIGHT)
-            chosen_sw = get_stroke_width(QUOTE_WEIGHT, is_bold, 22)
-            chosen_lh = 22 * 1.60
-            chosen_lines = wrap_text(d, clean_quote, chosen_font, bw, stroke_w=chosen_sw)
+            chosen_font, is_bold = load_font_with_bold(QUOTE_MIN_FONT_SIZE, QUOTE_WEIGHT)
+            chosen_sw = get_stroke_width(QUOTE_WEIGHT, is_bold, QUOTE_MIN_FONT_SIZE)
+            chosen_lh = QUOTE_MIN_FONT_SIZE * QUOTE_LINE_HEIGHT_MULT
+            chosen_lines = wrap_text(d, clean_quote, chosen_font, usable_w, stroke_w=chosen_sw)
 
         total_h = len(chosen_lines) * chosen_lh
         y_cursor = by + (bh - total_h) / 2
