@@ -37,7 +37,7 @@ BOLD_STROKE_DIVISOR = 36      # Smaller = thicker stroke (e.g., 32–42); 0 disa
 BOLD_EXTRA_STROKE = 1         # Extra px stroke (0 = none, 1 = bolder, 2 = heavy; keep small for loops)
 
 # ---------------------------------------------------------------------------
-# Exact User Line & Alignment Controls (Adjust here to fine-tune)
+# Adaptive Big / Small Text & Alignment Controls (Adjust here to fine-tune)
 # ---------------------------------------------------------------------------
 QUOTE_BOX = (180, 338 + OY, 720, 580)  # (x, y, width, height) inside frame
 QUOTE_BOX_PAD_X = 10                   # Inner left/right margin inside QUOTE_BOX
@@ -45,10 +45,12 @@ QUOTE_BOX_PAD_Y = 10                   # Inner top/bottom margin inside QUOTE_BO
 QUOTE_OFFSET_X = 0                     # Fine horizontal shift in px (- is left, + is right)
 QUOTE_OFFSET_Y = 0                     # Fine vertical shift in px (- is up, + is down)
 QUOTE_ALIGN = "center"                 # "center", "left", or "right"
-QUOTE_MAX_FONT_SIZE = 74               # Largest font size tried when auto-fitting
-QUOTE_MIN_FONT_SIZE = 18               # Smallest font size tried before emergency wrap
+
+SMALL_TEXT_MAX_SIZE = 104              # Max font size for short/few-line quotes
+BIG_TEXT_MAX_SIZE = 74                 # Starting font size when text has many/long lines
+QUOTE_MIN_FONT_SIZE = 18               # Floor font size before wrapping long lines
 QUOTE_LINE_HEIGHT_MULT = 1.62          # Vertical line spacing for Kannada matras/ottaksharas
-STRICT_USER_LINES = True               # Keep every '\n' line as its own line without extra breaks
+STRICT_USER_LINES = True               # Keep user lines intact unless a line overflows width
 PRESERVE_SPACES = True                 # Keep intentional multiple spaces inside a line
 
 # ---------------------------------------------------------------------------
@@ -138,7 +140,7 @@ def normalize_kannada(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Text Measurement & Exact Line Extraction
+# Text Measurement, Wrapping & Adaptive Sizing
 # ---------------------------------------------------------------------------
 def measure_text_width(
     draw: ImageDraw.ImageDraw,
@@ -152,14 +154,14 @@ def measure_text_width(
     return float(bbox[2] - bbox[0])
 
 
-def _emergency_wrap_if_needed(
+def _wrap_overflowing_line(
     draw: ImageDraw.ImageDraw,
     line_text: str,
     f: ImageFont.FreeTypeFont,
     max_w: float,
     stroke_w: int,
 ) -> list[str]:
-    """Used only at minimum font size if a single line still exceeds `max_w`."""
+    """Wraps a single line only when its measured width exceeds `max_w`."""
     if line_text == "" or measure_text_width(draw, line_text, f, stroke_w) <= max_w:
         return [line_text]
 
@@ -206,12 +208,13 @@ def extract_user_lines(
     f: ImageFont.FreeTypeFont,
     max_w: float,
     stroke_w: int = 0,
-    allow_emergency_wrap: bool = False,
+    wrap_if_overflow: bool = False,
 ) -> list[str]:
     """
-    Returns the exact lines entered by the user. When `STRICT_USER_LINES` is True,
-    lines are not split into extra lines during font-size search; if `allow_emergency_wrap`
-    is True at the smallest font size and a line still overflows `max_w`, it wraps safely.
+    Preserves explicit `\n` lines from the user. During size search (`wrap_if_overflow=False`),
+    lines are kept intact so long lines scale down first; if `wrap_if_overflow=True` (used
+    when even `QUOTE_MIN_FONT_SIZE` is wider than `max_w`), overflowing lines wrap cleanly
+    so nothing is ever clipped off the side.
     """
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     raw_lines = normalized.split("\n")
@@ -221,14 +224,70 @@ def extract_user_lines(
         clean_line = raw.rstrip(" \t")
         if not PRESERVE_SPACES and clean_line:
             clean_line = " ".join(clean_line.split())
-        if STRICT_USER_LINES:
-            if allow_emergency_wrap:
-                lines.extend(_emergency_wrap_if_needed(draw, clean_line, f, max_w, stroke_w))
-            else:
-                lines.append(clean_line)
+        if wrap_if_overflow or not STRICT_USER_LINES:
+            lines.extend(_wrap_overflowing_line(draw, clean_line, f, max_w, stroke_w))
         else:
-            lines.extend(_emergency_wrap_if_needed(draw, clean_line, f, max_w, stroke_w))
+            lines.append(clean_line)
     return lines
+
+
+def _pick_starting_font_size(text: str) -> int:
+    """
+    Adapts starting font size for small/short text vs. big/long text:
+    - Short text (1–2 lines, concise length) can scale up to `SMALL_TEXT_MAX_SIZE`.
+    - Longer or multi-line text starts at `BIG_TEXT_MAX_SIZE` so it fits comfortably.
+    """
+    lines = text.replace("\r\n", "\n").split("\n")
+    non_empty = [ln.strip() for ln in lines if ln.strip()]
+    max_len = max((len(ln) for ln in non_empty), default=0)
+
+    if len(non_empty) <= 2 and max_len <= 28:
+        return SMALL_TEXT_MAX_SIZE
+    if len(non_empty) <= 3 and max_len <= 18:
+        return max(BIG_TEXT_MAX_SIZE, min(SMALL_TEXT_MAX_SIZE, 88))
+    return BIG_TEXT_MAX_SIZE
+
+
+def fit_quote_lines(
+    draw: ImageDraw.ImageDraw,
+    clean_quote: str,
+    usable_w: float,
+    usable_h: float,
+) -> tuple[ImageFont.FreeTypeFont, list[str], float, int]:
+    """
+    Finds the largest font size that fits `clean_quote` within `(usable_w, usable_h)`.
+    If even `QUOTE_MIN_FONT_SIZE` overflows horizontally or vertically, wraps any
+    wide line and scales down until it fits without clipping.
+    """
+    start_size = max(_pick_starting_font_size(clean_quote), QUOTE_MIN_FONT_SIZE)
+
+    # Pass 1: Keep explicit user lines intact while scaling down to fit
+    for size in range(start_size, QUOTE_MIN_FONT_SIZE - 1, -2):
+        f, is_bold = load_font_with_bold(size, QUOTE_WEIGHT)
+        sw = get_stroke_width(QUOTE_WEIGHT, is_bold, size)
+        lh = size * QUOTE_LINE_HEIGHT_MULT
+        lines = extract_user_lines(draw, clean_quote, f, usable_w, stroke_w=sw, wrap_if_overflow=False)
+
+        widest = max((measure_text_width(draw, ln, f, sw) for ln in lines), default=0.0)
+        total_h = len(lines) * lh
+        if total_h <= usable_h and widest <= usable_w:
+            return f, lines, lh, sw
+
+    # Pass 2: Allow wrapping lines that exceed `usable_w` at `QUOTE_MIN_FONT_SIZE`
+    f_min, is_bold_min = load_font_with_bold(QUOTE_MIN_FONT_SIZE, QUOTE_WEIGHT)
+    sw_min = get_stroke_width(QUOTE_WEIGHT, is_bold_min, QUOTE_MIN_FONT_SIZE)
+    lh_min = QUOTE_MIN_FONT_SIZE * QUOTE_LINE_HEIGHT_MULT
+    wrapped_lines = extract_user_lines(
+        draw, clean_quote, f_min, usable_w, stroke_w=sw_min, wrap_if_overflow=True
+    )
+
+    # If wrapped lines still exceed `usable_h`, tighten line height slightly down to 1.35x
+    for mult in (QUOTE_LINE_HEIGHT_MULT, 1.50, 1.40, 1.35):
+        lh_try = QUOTE_MIN_FONT_SIZE * mult
+        if len(wrapped_lines) * lh_try <= usable_h:
+            return f_min, wrapped_lines, lh_try, sw_min
+
+    return f_min, wrapped_lines, lh_min, sw_min
 
 
 def compute_line_x(
@@ -388,7 +447,7 @@ def make_image(quote: str) -> Image.Image:
     quote_marks(img)
     compass(img, 1008, FOOTER_Y)
 
-    # Render exact user-specified lines with auto-fit font size and chosen alignment
+    # Render quote with adaptive big/small sizing and safe overflow wrapping
     d = ImageDraw.Draw(img)
     bx, by, bw, bh = QUOTE_BOX
     inner_x = bx + QUOTE_BOX_PAD_X + QUOTE_OFFSET_X
@@ -399,32 +458,9 @@ def make_image(quote: str) -> Image.Image:
     clean_quote = normalize_kannada(quote.strip("\r\n"))
 
     if clean_quote.strip():
-        chosen_font = None
-        chosen_lines: list[str] = []
-        chosen_lh = 0.0
-        chosen_sw = 0
-
-        for size in range(QUOTE_MAX_FONT_SIZE, QUOTE_MIN_FONT_SIZE - 1, -2):
-            f, is_bold = load_font_with_bold(size, QUOTE_WEIGHT)
-            sw = get_stroke_width(QUOTE_WEIGHT, is_bold, size)
-            lh = size * QUOTE_LINE_HEIGHT_MULT
-            lines = extract_user_lines(d, clean_quote, f, usable_w, stroke_w=sw, allow_emergency_wrap=False)
-
-            widest = max((measure_text_width(d, ln, f, sw) for ln in lines), default=0)
-            if len(lines) * lh <= usable_h and widest <= usable_w:
-                chosen_font = f
-                chosen_lines = lines
-                chosen_lh = lh
-                chosen_sw = sw
-                break
-
-        if chosen_font is None:
-            chosen_font, is_bold = load_font_with_bold(QUOTE_MIN_FONT_SIZE, QUOTE_WEIGHT)
-            chosen_sw = get_stroke_width(QUOTE_WEIGHT, is_bold, QUOTE_MIN_FONT_SIZE)
-            chosen_lh = QUOTE_MIN_FONT_SIZE * QUOTE_LINE_HEIGHT_MULT
-            chosen_lines = extract_user_lines(
-                d, clean_quote, chosen_font, usable_w, stroke_w=chosen_sw, allow_emergency_wrap=True
-            )
+        chosen_font, chosen_lines, chosen_lh, chosen_sw = fit_quote_lines(
+            d, clean_quote, usable_w, usable_h
+        )
 
         total_h = len(chosen_lines) * chosen_lh
         y_cursor = inner_y + max(0.0, (usable_h - total_h) / 2.0)
