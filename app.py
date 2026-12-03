@@ -37,17 +37,18 @@ BOLD_STROKE_DIVISOR = 36      # Smaller = thicker stroke (e.g., 32–42); 0 disa
 BOLD_EXTRA_STROKE = 1         # Extra px stroke (0 = none, 1 = bolder, 2 = heavy; keep small for loops)
 
 # ---------------------------------------------------------------------------
-# Quote Box, Line-Break & Spacing Controls (Adjust here to fine-tune)
+# Exact User Line & Alignment Controls (Adjust here to fine-tune)
 # ---------------------------------------------------------------------------
-QUOTE_BOX = (185, 340 + OY, 710, 575)  # Wider (x, y, width, height) inside frame
-QUOTE_BOX_PAD_X = 12                   # Inner horizontal padding inside QUOTE_BOX
-QUOTE_BOX_PAD_Y = 12                   # Inner vertical padding inside QUOTE_BOX
+QUOTE_BOX = (180, 338 + OY, 720, 580)  # (x, y, width, height) inside frame
+QUOTE_BOX_PAD_X = 10                   # Inner left/right margin inside QUOTE_BOX
+QUOTE_BOX_PAD_Y = 10                   # Inner top/bottom margin inside QUOTE_BOX
 QUOTE_OFFSET_X = 0                     # Fine horizontal shift in px (- is left, + is right)
 QUOTE_OFFSET_Y = 0                     # Fine vertical shift in px (- is up, + is down)
-QUOTE_MAX_FONT_SIZE = 74               # Starting font size so long lines fit on 1 line
-QUOTE_MIN_FONT_SIZE = 20               # Floor font size when fitting long/many lines
+QUOTE_ALIGN = "center"                 # "center", "left", or "right"
+QUOTE_MAX_FONT_SIZE = 74               # Largest font size tried when auto-fitting
+QUOTE_MIN_FONT_SIZE = 18               # Smallest font size tried before emergency wrap
 QUOTE_LINE_HEIGHT_MULT = 1.62          # Vertical line spacing for Kannada matras/ottaksharas
-RESPECT_EXPLICIT_NEWLINES = True       # Keep each '\n' line on its own line when it fits
+STRICT_USER_LINES = True               # Keep every '\n' line as its own line without extra breaks
 PRESERVE_SPACES = True                 # Keep intentional multiple spaces inside a line
 
 # ---------------------------------------------------------------------------
@@ -137,7 +138,7 @@ def normalize_kannada(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Text Measurement & Exact-Line-Preserving Wrapping
+# Text Measurement & Exact Line Extraction
 # ---------------------------------------------------------------------------
 def measure_text_width(
     draw: ImageDraw.ImageDraw,
@@ -151,89 +152,101 @@ def measure_text_width(
     return float(bbox[2] - bbox[0])
 
 
-def _split_line_preserving_spaces(
+def _emergency_wrap_if_needed(
     draw: ImageDraw.ImageDraw,
     line_text: str,
     f: ImageFont.FreeTypeFont,
     max_w: float,
     stroke_w: int,
 ) -> list[str]:
-    """
-    Keeps `line_text` on a single line if it fits within `max_w` (preserving
-    multiple spaces). Only wraps if the line genuinely exceeds `max_w`.
-    """
-    if line_text == "":
-        return [""]
-
-    if measure_text_width(draw, line_text, f, stroke_w) <= max_w:
+    """Used only at minimum font size if a single line still exceeds `max_w`."""
+    if line_text == "" or measure_text_width(draw, line_text, f, stroke_w) <= max_w:
         return [line_text]
 
-    # Split into alternating (word/non-space chunk, whitespace chunk) tokens
     if PRESERVE_SPACES:
         tokens = re.findall(r"\S+|\s+", line_text)
-    else:
-        tokens = line_text.split()
-        wrapped: list[str] = []
-        current = ""
+        out: list[str] = []
+        cur = ""
+        gap = ""
         for tok in tokens:
-            candidate = f"{current} {tok}".strip()
-            if measure_text_width(draw, candidate, f, stroke_w) <= max_w or not current:
-                current = candidate
+            if tok.isspace():
+                if cur:
+                    gap += tok
+                continue
+            cand = f"{cur}{gap}{tok}"
+            if measure_text_width(draw, cand, f, stroke_w) <= max_w or not cur:
+                cur = cand
+                gap = ""
             else:
-                wrapped.append(current)
-                current = tok
-        if current:
-            wrapped.append(current)
-        return wrapped or [line_text]
+                out.append(cur.rstrip())
+                cur = tok
+                gap = ""
+        if cur:
+            out.append(cur.rstrip())
+        return out or [line_text]
 
-    wrapped_lines: list[str] = []
-    current = ""
-    pending_space = ""
-
-    for tok in tokens:
-        if tok.isspace():
-            if current:
-                pending_space += tok
-            continue
-
-        candidate = f"{current}{pending_space}{tok}"
-        if measure_text_width(draw, candidate, f, stroke_w) <= max_w or not current:
-            current = candidate
-            pending_space = ""
+    words = line_text.split()
+    out = []
+    cur = ""
+    for w in words:
+        cand = f"{cur} {w}".strip()
+        if measure_text_width(draw, cand, f, stroke_w) <= max_w or not cur:
+            cur = cand
         else:
-            wrapped_lines.append(current.rstrip())
-            current = tok
-            pending_space = ""
-
-    if current:
-        wrapped_lines.append(current.rstrip())
-
-    return wrapped_lines or [line_text]
+            out.append(cur)
+            cur = w
+    if cur:
+        out.append(cur)
+    return out or [line_text]
 
 
-def prepare_quote_lines(
+def extract_user_lines(
     draw: ImageDraw.ImageDraw,
     text: str,
     f: ImageFont.FreeTypeFont,
     max_w: float,
     stroke_w: int = 0,
+    allow_emergency_wrap: bool = False,
 ) -> list[str]:
     """
-    Honors explicit `\n` line breaks first so each entered line stays separate,
-    while only wrapping a line if it exceeds `max_w`.
+    Returns the exact lines entered by the user. When `STRICT_USER_LINES` is True,
+    lines are not split into extra lines during font-size search; if `allow_emergency_wrap`
+    is True at the smallest font size and a line still overflows `max_w`, it wraps safely.
     """
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    if RESPECT_EXPLICIT_NEWLINES:
-        raw_lines = normalized.split("\n")
-    else:
-        raw_lines = [" ".join(normalized.split())]
+    raw_lines = normalized.split("\n")
 
-    result: list[str] = []
-    for raw_line in raw_lines:
-        # Trim trailing spaces that would artificially inflate width, while keeping internal gaps
-        line_clean = raw_line.rstrip(" \t")
-        result.extend(_split_line_preserving_spaces(draw, line_clean, f, max_w, stroke_w))
-    return result
+    lines: list[str] = []
+    for raw in raw_lines:
+        clean_line = raw.rstrip(" \t")
+        if not PRESERVE_SPACES and clean_line:
+            clean_line = " ".join(clean_line.split())
+        if STRICT_USER_LINES:
+            if allow_emergency_wrap:
+                lines.extend(_emergency_wrap_if_needed(draw, clean_line, f, max_w, stroke_w))
+            else:
+                lines.append(clean_line)
+        else:
+            lines.extend(_emergency_wrap_if_needed(draw, clean_line, f, max_w, stroke_w))
+    return lines
+
+
+def compute_line_x(
+    align: str,
+    inner_x: float,
+    usable_w: float,
+    lw: float,
+    bbox_left: float,
+) -> float:
+    """Computes exact X origin so `textbbox` left/center/right matches `inner_x`..`inner_x + usable_w`."""
+    mode = (align or "center").lower().strip()
+    if mode == "left":
+        target_left = inner_x
+    elif mode == "right":
+        target_left = inner_x + usable_w - lw
+    else:
+        target_left = inner_x + (usable_w - lw) / 2.0
+    return target_left - bbox_left
 
 
 def draw_centered_text(
@@ -375,14 +388,13 @@ def make_image(quote: str) -> Image.Image:
     quote_marks(img)
     compass(img, 1008, FOOTER_Y)
 
-    # Auto-fitted Daily Quote preserving explicit lines & internal spaces
+    # Render exact user-specified lines with auto-fit font size and chosen alignment
     d = ImageDraw.Draw(img)
     bx, by, bw, bh = QUOTE_BOX
     inner_x = bx + QUOTE_BOX_PAD_X + QUOTE_OFFSET_X
     inner_y = by + QUOTE_BOX_PAD_Y + QUOTE_OFFSET_Y
     usable_w = max(120.0, bw - (2 * QUOTE_BOX_PAD_X))
     usable_h = max(120.0, bh - (2 * QUOTE_BOX_PAD_Y))
-    box_center_x = inner_x + (usable_w / 2.0)
 
     clean_quote = normalize_kannada(quote.strip("\r\n"))
 
@@ -396,7 +408,7 @@ def make_image(quote: str) -> Image.Image:
             f, is_bold = load_font_with_bold(size, QUOTE_WEIGHT)
             sw = get_stroke_width(QUOTE_WEIGHT, is_bold, size)
             lh = size * QUOTE_LINE_HEIGHT_MULT
-            lines = prepare_quote_lines(d, clean_quote, f, usable_w, stroke_w=sw)
+            lines = extract_user_lines(d, clean_quote, f, usable_w, stroke_w=sw, allow_emergency_wrap=False)
 
             widest = max((measure_text_width(d, ln, f, sw) for ln in lines), default=0)
             if len(lines) * lh <= usable_h and widest <= usable_w:
@@ -410,7 +422,9 @@ def make_image(quote: str) -> Image.Image:
             chosen_font, is_bold = load_font_with_bold(QUOTE_MIN_FONT_SIZE, QUOTE_WEIGHT)
             chosen_sw = get_stroke_width(QUOTE_WEIGHT, is_bold, QUOTE_MIN_FONT_SIZE)
             chosen_lh = QUOTE_MIN_FONT_SIZE * QUOTE_LINE_HEIGHT_MULT
-            chosen_lines = prepare_quote_lines(d, clean_quote, chosen_font, usable_w, stroke_w=chosen_sw)
+            chosen_lines = extract_user_lines(
+                d, clean_quote, chosen_font, usable_w, stroke_w=chosen_sw, allow_emergency_wrap=True
+            )
 
         total_h = len(chosen_lines) * chosen_lh
         y_cursor = inner_y + max(0.0, (usable_h - total_h) / 2.0)
@@ -420,7 +434,7 @@ def make_image(quote: str) -> Image.Image:
                 bbox = d.textbbox((0, 0), ln, font=chosen_font, stroke_width=chosen_sw)
                 lw = bbox[2] - bbox[0]
                 lh_actual = bbox[3] - bbox[1]
-                x = box_center_x - (lw / 2.0) - bbox[0]
+                x = compute_line_x(QUOTE_ALIGN, inner_x, usable_w, lw, bbox[0])
                 y = y_cursor + (chosen_lh - lh_actual) / 2.0 - bbox[1]
                 d.text(
                     (x, y),
