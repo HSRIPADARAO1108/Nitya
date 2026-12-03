@@ -1,85 +1,187 @@
-import io, math, base64, datetime
-from urllib.parse import quote as urlquote
+import base64
+import datetime
+import io
+import math
+import unicodedata
 from pathlib import Path
+from urllib.parse import quote as urlquote
+
 import streamlit as st
 import streamlit.components.v1 as components
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features
 
+# ---------------------------------------------------------------------------
+# Paths & Canvas Configuration
+# ---------------------------------------------------------------------------
 HERE = Path(__file__).parent
-FONT = str(HERE / "NotoSansKannada.ttf")
-ART = HERE / "shrine.jpeg"          # the pencil sketch (keep next to app.py)
-WATERMARK = HERE / "watermark.png"  # your handwritten logo, transparent PNG (keep next to app.py)
-OY = 235                            # extra height added on top for the shrine + title
+FONT_REGULAR = HERE / "NotoSansKannada.ttf"
+FONT_BOLD = HERE / "NotoSansKannada-Bold.ttf"  # Optional static bold if present
+ART = HERE / "shrine.jpeg"
+WATERMARK = HERE / "watermark.png"
+
+OY = 235
 W, H = 1080, 1227 + OY
-BG = (255, 246, 20)                 # brighter lemon yellow (was 254, 238, 4 = your reference)
+BG = (255, 246, 20)
 YEL, BLK, NAVY = BG, (10, 10, 10), (29, 42, 68)
 
-# ---- FIXED PARTS (edit here only if the template ever changes) ----
+# ---------------------------------------------------------------------------
+# Fixed Template Copy & Layout Coordinates
+# ---------------------------------------------------------------------------
 TITLE = "ನಿತ್ಯ ಸತ್ಯ"
 AUTHOR = "ಕೆ. ಎಸ್. ಗುರುರಾಜ್"
 FOOTER = ": ಲೋಕಾ ಸಮಸ್ತಾ ಸುಖಿನೋಭವಂತು :"
-ART_OPACITY = 1.0                   # shrine line darkness (1.0 = full black ink)
-ART_CENTER = (540, 160)             # centre of the shrine (above the title)
-ART_HEIGHT = 300                    # height of the shrine in pixels
-QUOTE_BOX = (210, 335 + OY, 660, 580)   # x, y, width, height of the quote area
-AUTHOR_Y = 1094 + OY                # name line (above the footer)
-FOOTER_Y = 1160 + OY                # footer line
-CENTER_X = W / 2                    # exact horizontal centre for title, name, footer
 
-# ---- WATERMARK (centre of the quote frame) ----
-WM_CENTER = (540, 625 + OY)         # exact centre of the frame: x = page centre, y = frame middle
-WM_HEIGHT = 560                     # height of the watermark in pixels
-WM_OPACITY = 0.24                   # 0.0 = invisible ... 1.0 = solid
-QUOTE_WEIGHT = 760                  # quote boldness: 600 = semi-bold, 700 = bold, 900 = extra bold
-QUOTE_STROKE = 0                    # extra thickening in pixels (0 = none, 1 = bolder)
+ART_OPACITY = 1.0
+ART_CENTER = (540, 160)
+ART_HEIGHT = 300
+
+QUOTE_BOX = (210, 335 + OY, 660, 580)  # (x, y, width, height)
+AUTHOR_Y = 1094 + OY
+FOOTER_Y = 1160 + OY
+CENTER_X = W / 2
+
+WM_CENTER = (540, 625 + OY)
+WM_HEIGHT = 560
+WM_OPACITY = 0.24
+
+# Typography weights & stroke fallback
+TITLE_WEIGHT = 800
+QUOTE_WEIGHT = 750
+META_WEIGHT = 700
+FORCE_STROKE_FALLBACK = 1  # Extra px thickening if variable/bold font isn't active
 
 
-def font(size, weight=700):
-    f = ImageFont.truetype(FONT, int(size))
+# ---------------------------------------------------------------------------
+# Font Loading, Shaping & Bold Support
+# ---------------------------------------------------------------------------
+def has_raqm() -> bool:
+    """Check if Pillow was built with HarfBuzz/Raqm for proper Kannada shaping."""
+    return bool(features.check("raqm"))
+
+
+@st.cache_resource
+def load_font_with_bold(size: int, weight: int = 700) -> tuple[ImageFont.FreeTypeFont, bool]:
+    """
+    Loads NotoSansKannada with true bold support:
+    1. Uses NotoSansKannada-Bold.ttf if available and weight >= 650.
+    2. Otherwise loads NotoSansKannada.ttf and inspects its variable axes dynamically
+       so single-axis ('wght') variable fonts don't fail on a 2-axis list.
+    Returns (font_object, is_true_bold_applied).
+    """
+    font_path = FONT_BOLD if (weight >= 650 and FONT_BOLD.exists()) else FONT_REGULAR
+    layout_engine = ImageFont.Layout.RAQM if has_raqm() else ImageFont.Layout.BASIC
+    f = ImageFont.truetype(str(font_path), int(size), layout_engine=layout_engine)
+
+    if font_path == FONT_BOLD:
+        return f, True
+
+    true_bold = False
     try:
-        f.set_variation_by_axes([weight, 100])
+        axes = f.get_variation_axes()
+        if axes:
+            coords = []
+            for ax in axes:
+                tag = ax.get("tag") or ax.get("name", "")
+                if tag in ("wght", "Weight"):
+                    clamped = max(ax["minimum"], min(ax["maximum"], weight))
+                    coords.append(clamped)
+                    if clamped >= 650:
+                        true_bold = True
+                else:
+                    coords.append(ax["default"])
+            f.set_variation_by_axes(coords)
     except Exception:
         pass
-    return f
+
+    return f, true_bold
 
 
-def wrap(d, text, f, max_w):
-    lines = []
+def get_stroke_width(requested_weight: int, true_bold: bool, font_size: int) -> int:
+    """Provide clean faux-bold stroke only when true bold font/axis isn't active."""
+    if requested_weight < 650 or true_bold:
+        return 0
+    return max(FORCE_STROKE_FALLBACK, round(font_size / 42))
+
+
+def normalize_kannada(text: str) -> str:
+    """Normalize Unicode to NFC so split Kannada vowel signs combine cleanly."""
+    return unicodedata.normalize("NFC", text)
+
+
+# ---------------------------------------------------------------------------
+# Text Measurement & Wrapping
+# ---------------------------------------------------------------------------
+def measure_text_width(draw: ImageDraw.ImageDraw, text: str, f: ImageFont.FreeTypeFont, stroke_w: int = 0) -> float:
+    if not text:
+        return 0.0
+    bbox = draw.textbbox((0, 0), text, font=f, stroke_width=stroke_w)
+    return float(bbox[2] - bbox[0])
+
+
+def wrap_text(draw: ImageDraw.ImageDraw, text: str, f: ImageFont.FreeTypeFont, max_w: float, stroke_w: int = 0) -> list[str]:
+    """Word-wrap text using actual rendered bounding boxes (handles Kannada clusters safely)."""
+    lines: list[str] = []
     for para in text.split("\n"):
-        words, line = para.split(), ""
+        words = para.split()
         if not words:
             lines.append("")
             continue
-        for w in words:
-            t = f"{line} {w}".strip()
-            if d.textlength(t, font=f) <= max_w or not line:
-                line = t
+
+        current_line = ""
+        for word in words:
+            candidate = f"{current_line} {word}".strip()
+            if measure_text_width(draw, candidate, f, stroke_w) <= max_w or not current_line:
+                current_line = candidate
             else:
-                lines.append(line)
-                line = w
-        lines.append(line)
+                lines.append(current_line)
+                current_line = word
+        if current_line:
+            lines.append(current_line)
     return lines
 
 
-def smooth(size, fn, S=4):
-    """Draw shapes at S x size and shrink -> anti-aliased edges."""
+def draw_centered_text(
+    draw: ImageDraw.ImageDraw,
+    center_xy: tuple[float, float],
+    text: str,
+    size: int,
+    weight: int = 700,
+    fill: tuple[int, int, int] = BLK,
+) -> None:
+    """Draw single-line text centered cleanly via textbbox without clipping Kannada matras."""
+    clean = normalize_kannada(text)
+    f, is_bold = load_font_with_bold(size, weight)
+    sw = get_stroke_width(weight, is_bold, size)
+
+    bbox = draw.textbbox((0, 0), clean, font=f, stroke_width=sw)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    x = center_xy[0] - (tw / 2) - bbox[0]
+    y = center_xy[1] - (th / 2) - bbox[1]
+
+    draw.text((x, y), clean, font=f, fill=fill, stroke_width=sw, stroke_fill=fill)
+
+
+# ---------------------------------------------------------------------------
+# Vector Ornaments & Image Layers
+# ---------------------------------------------------------------------------
+def smooth(size: tuple[int, int], fn, scale: int = 4) -> Image.Image:
     w, h = size
-    big = Image.new("RGBA", (w * S, h * S), (0, 0, 0, 0))
-    fn(ImageDraw.Draw(big), S)
+    big = Image.new("RGBA", (w * scale, h * scale), (0, 0, 0, 0))
+    fn(ImageDraw.Draw(big), scale)
     return big.resize((w, h), Image.LANCZOS)
 
 
-def comma(dr, S, cx, cy):
-    """Round blob with a curved tail going down-left (like the 9 of a closing quote)."""
+def comma(dr: ImageDraw.ImageDraw, S: int, cx: float, cy: float) -> None:
     r = 31
     dr.ellipse(((cx - r) * S, (cy - r) * S, (cx + r) * S, (cy + r) * S), fill=BLK)
     pts = []
-    for t in range(0, 21):
+    for t in range(21):
         u = t / 20
         x = (1 - u) ** 2 * (cx + r) + 2 * (1 - u) * u * (cx + 26) + u ** 2 * (cx - 30)
         y = (1 - u) ** 2 * (cy + 4) + 2 * (1 - u) * u * (cy + 50) + u ** 2 * (cy + 68)
         pts.append((x * S, y * S))
-    for t in range(0, 21):
+    for t in range(21):
         u = t / 20
         x = (1 - u) ** 2 * (cx - 30) + 2 * (1 - u) * u * (cx - 8) + u ** 2 * (cx - r)
         y = (1 - u) ** 2 * (cy + 68) + 2 * (1 - u) * u * (cy + 28) + u ** 2 * (cy + 4)
@@ -87,15 +189,15 @@ def comma(dr, S, cx, cy):
     dr.polygon(pts, fill=BLK)
 
 
-def quote_marks(img):
+def quote_marks(img: Image.Image) -> None:
     lay = smooth((200, 130), lambda dr, S: (comma(dr, S, 60, 40), comma(dr, S, 138, 40)))
     img.paste(lay, (831, 235 + OY), lay)
     op = lay.rotate(180)
     img.paste(op, (49, 880 + OY), op)
 
 
-def compass(img, cx, cy):
-    def fn(dr, S):
+def compass(img: Image.Image, cx: int, cy: int) -> None:
+    def fn(dr: ImageDraw.ImageDraw, S: int) -> None:
         c = 55
         dr.ellipse(((c - 37) * S, (c - 37) * S, (c + 37) * S, (c + 37) * S), outline=NAVY, width=3 * S)
         dr.ellipse(((c - 31) * S, (c - 31) * S, (c + 31) * S, (c + 31) * S), outline=NAVY, width=2 * S)
@@ -106,21 +208,17 @@ def compass(img, cx, cy):
             pts.append(((c + rad * math.cos(ang)) * S, (c + rad * math.sin(ang)) * S))
         dr.polygon(pts, fill=NAVY)
         dr.ellipse(((c - 4) * S, (c - 4) * S, (c + 4) * S, (c + 4) * S), fill=YEL)
+
     lay = smooth((110, 110), fn)
     img.paste(lay, (cx - 55, cy - 55), lay)
 
 
-_art_cache = {}
-
-
-def art_layer():
-    """Pencil sketch -> transparent ink layer (paper turns see-through, lines stay)."""
-    if "a" in _art_cache:
-        return _art_cache["a"]
+@st.cache_resource
+def art_layer() -> Image.Image:
     g = ImageOps.grayscale(Image.open(ART))
     g = ImageOps.autocontrast(g, cutoff=1)
     g = g.point(lambda v: 255 if v > 215 else int(255 * (v / 215) ** 1.3))
-    ink = ImageOps.invert(g)                       # 255 = line, 0 = paper
+    ink = ImageOps.invert(g)
     box = ink.point(lambda v: 255 if v > 40 else 0).getbbox()
     if box:
         ink = ink.crop(box)
@@ -130,79 +228,124 @@ def art_layer():
     ink = ink.point(lambda v: min(255, int(v * 1.25 * ART_OPACITY)))
     layer = Image.new("RGBA", ink.size, (10, 10, 10, 0))
     layer.putalpha(ink)
-    _art_cache["a"] = layer
     return layer
 
 
-def watermark_layer():
-    """Handwritten logo (transparent PNG) -> faint watermark, resized and made see-through."""
-    if "w" in _art_cache:
-        return _art_cache["w"]
+@st.cache_resource
+def watermark_layer() -> Image.Image:
     wm = Image.open(WATERMARK).convert("RGBA")
     box = wm.getchannel("A").point(lambda v: 255 if v > 10 else 0).getbbox()
     if box:
-        wm = wm.crop(box)                          # trim empty margin so centring is exact
+        wm = wm.crop(box)
     ratio = WM_HEIGHT / wm.height
     wm = wm.resize((int(wm.width * ratio), WM_HEIGHT), Image.LANCZOS)
     r, g, b, a = wm.split()
     a = a.point(lambda v: int(v * WM_OPACITY))
-    wm = Image.merge("RGBA", (r, g, b, a))
-    _art_cache["w"] = wm
-    return wm
+    return Image.merge("RGBA", (r, g, b, a))
 
 
+# ---------------------------------------------------------------------------
+# Main Card Composition
+# ---------------------------------------------------------------------------
 def make_image(quote: str) -> Image.Image:
-    # flat bright lemon-yellow background
     img = Image.new("RGB", (W, H), BG)
 
-    # sacred artwork sits at the very back, behind everything
     if ART.exists():
         a = art_layer()
         img.paste(a, (ART_CENTER[0] - a.width // 2, ART_CENTER[1] - a.height // 2), a)
 
-    # watermark: centred inside the frame, behind the quote text
     if WATERMARK.exists():
         wm = watermark_layer()
         img.paste(wm, (WM_CENTER[0] - wm.width // 2, WM_CENTER[1] - wm.height // 2), wm)
 
     d = ImageDraw.Draw(img)
-    d.text((CENTER_X, 148 + OY), TITLE, font=font(68), fill=BLK, anchor="mm")
-    d.text((CENTER_X, AUTHOR_Y), AUTHOR, font=font(50), fill=BLK, anchor="mm")
-    d.text((CENTER_X, FOOTER_Y), FOOTER, font=font(44), fill=BLK, anchor="mm")
 
-    # frame is centred on the page: equal 138 px margin on the left and right
-    for x0, y0, x1, y1 in [(138, 222, 802, 245), (138, 222, 160, 882), (920, 368, 942, 945),
-                           (278, 1005, 820, 1027), (844, 1005, 942, 1027), (920, 968, 942, 1027)]:
+    # Header, Author & Footer with true bold weight
+    draw_centered_text(d, (CENTER_X, 148 + OY), TITLE, size=68, weight=TITLE_WEIGHT, fill=BLK)
+    draw_centered_text(d, (CENTER_X, AUTHOR_Y), AUTHOR, size=50, weight=META_WEIGHT, fill=BLK)
+    draw_centered_text(d, (CENTER_X, FOOTER_Y), FOOTER, size=44, weight=META_WEIGHT, fill=BLK)
+
+    # Decorative Border Bars
+    for x0, y0, x1, y1 in [
+        (138, 222, 802, 245),
+        (138, 222, 160, 882),
+        (920, 368, 942, 945),
+        (278, 1005, 820, 1027),
+        (844, 1005, 942, 1027),
+        (920, 968, 942, 1027),
+    ]:
         d.rectangle((x0, y0 + OY, x1, y1 + OY), fill=BLK)
 
     quote_marks(img)
     compass(img, 1008, FOOTER_Y)
 
-    # daily quote, auto-fit
+    # Auto-fitted Daily Quote
     d = ImageDraw.Draw(img)
     bx, by, bw, bh = QUOTE_BOX
-    quote = quote.strip()
-    if quote:
-        size = 110
-        while size >= 22:
-            f = font(size, QUOTE_WEIGHT)
-            lh = size * 1.55
-            lines = wrap(d, quote, f, bw)
-            if len(lines) * lh <= bh:
+    clean_quote = normalize_kannada(quote.strip())
+
+    if clean_quote:
+        chosen_font = None
+        chosen_lines: list[str] = []
+        chosen_lh = 0.0
+        chosen_sw = 0
+
+        for size in range(110, 20, -2):
+            f, is_bold = load_font_with_bold(size, QUOTE_WEIGHT)
+            sw = get_stroke_width(QUOTE_WEIGHT, is_bold, size)
+            lh = size * 1.60  # Extra breathing room for Kannada top/bottom matras
+            lines = wrap_text(d, clean_quote, f, bw, stroke_w=sw)
+
+            # Ensure both total height AND widest single word fit inside QUOTE_BOX
+            widest = max((measure_text_width(d, ln, f, sw) for ln in lines), default=0)
+            if len(lines) * lh <= bh and widest <= bw:
+                chosen_font = f
+                chosen_lines = lines
+                chosen_lh = lh
+                chosen_sw = sw
                 break
-            size -= 2
-        y = by + (bh - len(lines) * lh) / 2 + lh / 2
-        for ln in lines:
-            d.text((bx + bw / 2, y), ln, font=f, fill=BLK, anchor="mm",
-                   stroke_width=QUOTE_STROKE, stroke_fill=BLK)
-            y += lh
+
+        if chosen_font is None:
+            chosen_font, is_bold = load_font_with_bold(22, QUOTE_WEIGHT)
+            chosen_sw = get_stroke_width(QUOTE_WEIGHT, is_bold, 22)
+            chosen_lh = 22 * 1.60
+            chosen_lines = wrap_text(d, clean_quote, chosen_font, bw, stroke_w=chosen_sw)
+
+        total_h = len(chosen_lines) * chosen_lh
+        y_cursor = by + (bh - total_h) / 2
+
+        for ln in chosen_lines:
+            if ln:
+                bbox = d.textbbox((0, 0), ln, font=chosen_font, stroke_width=chosen_sw)
+                lw = bbox[2] - bbox[0]
+                lh_actual = bbox[3] - bbox[1]
+                x = bx + (bw - lw) / 2 - bbox[0]
+                y = y_cursor + (chosen_lh - lh_actual) / 2 - bbox[1]
+                d.text(
+                    (x, y),
+                    ln,
+                    font=chosen_font,
+                    fill=BLK,
+                    stroke_width=chosen_sw,
+                    stroke_fill=BLK,
+                )
+            y_cursor += chosen_lh
+
     return img
 
 
-# ------------------------- phone-friendly page -------------------------
-st.set_page_config(page_title="ನಿತ್ಯ ಸತ್ಯ", page_icon="🟡", layout="centered",
-                   initial_sidebar_state="collapsed")
-st.markdown("""
+# ---------------------------------------------------------------------------
+# Streamlit UI (Mobile-Optimized)
+# ---------------------------------------------------------------------------
+st.set_page_config(
+    page_title="ನಿತ್ಯ ಸತ್ಯ",
+    page_icon="🟡",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
+
+st.markdown(
+    """
 <style>
 #MainMenu, footer, header [data-testid="stToolbar"] {visibility:hidden;}
 [data-testid="stHeader"] {display:none;}
@@ -213,20 +356,37 @@ textarea {font-size:20px !important; line-height:1.5 !important;}
 }
 [data-testid="stFormSubmitButton"] > button {background:#e6bd00; color:#111; border:0;}
 .stDownloadButton > button {background:#111; color:#fff; border:0;}
-.stLinkButton > a {width:100%; padding:0.8rem 1rem; font-size:18px; font-weight:700; border-radius:10px; background:#25D366; color:#111 !important; border:0; text-align:center;}
+.stLinkButton > a {
+  width:100%; padding:0.8rem 1rem; font-size:18px; font-weight:700; border-radius:10px;
+  background:#25D366; color:#111 !important; border:0; text-align:center;
+}
 img {border-radius:10px;}
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 st.markdown("### 🟡 ನಿತ್ಯ ಸತ್ಯ")
+
+if not has_raqm():
+    st.warning(
+        "⚠️ Kannada text shaping (`libraqm`) is not active in this environment. "
+        "Add `libraqm0`, `libharfbuzz0b`, and `libfribidi0` to `packages.txt` and reboot the app."
+    )
 
 if "quote" not in st.session_state:
     st.session_state.quote = ""
 
 with st.form("f", clear_on_submit=False):
-    text = st.text_area("ಇಂದಿನ ಸುವಿಚಾರ", value=st.session_state.quote, height=170,
-                        placeholder="ಇಲ್ಲಿ ಬರೆಯಿರಿ…", label_visibility="collapsed")
+    text = st.text_area(
+        "ಇಂದಿನ ಸುವಿಚಾರ",
+        value=st.session_state.quote,
+        height=170,
+        placeholder="ಇಲ್ಲಿ ಬರೆಯಿರಿ…",
+        label_visibility="collapsed",
+    )
     ok = st.form_submit_button("✔ Make image")
+
 if ok:
     st.session_state.quote = text
 
@@ -241,8 +401,7 @@ fname = f"nitya-satya-{datetime.date.today()}.png"
 st.download_button("⬇ Download image", png, file_name=fname, mime="image/png")
 
 
-def share_button(png_bytes, filename):
-    """Opens the phone's own share sheet (WhatsApp, Instagram, Telegram...) with the image attached."""
+def share_button(png_bytes: bytes, filename: str) -> None:
     b64 = base64.b64encode(png_bytes).decode()
     html = f"""
 <style>
@@ -270,9 +429,9 @@ document.getElementById("b").onclick = async () => {{
   }}
 }};
 </script>"""
-    if hasattr(st, "iframe"):          # newer Streamlit
+    if hasattr(st, "iframe"):
         st.iframe(html, height=90)
-    else:                              # older Streamlit
+    else:
         components.html(html, height=90)
 
 
