@@ -22,7 +22,18 @@ WATERMARK = HERE / "watermark.png"
 OY = 235
 W, H = 1080, 1227 + OY
 BG = (255, 246, 20)
-YEL, BLK, NAVY = BG, (10, 10, 10), (29, 42, 68)
+YEL, NAVY = BG, (29, 42, 68)
+
+# ---------------------------------------------------------------------------
+# Bold & Darkness Tuning Controls (Adjust here to fine-tune)
+# ---------------------------------------------------------------------------
+INK_COLOR = (0, 0, 0)         # Deep pure black for maximum contrast on yellow
+BLK = INK_COLOR               # Keep border/ornament ink matching deep black
+TITLE_WEIGHT = 900            # Target weight for title (100..900)
+QUOTE_WEIGHT = 850            # Target weight for main quote (100..900)
+META_WEIGHT = 800             # Target weight for author & footer (100..900)
+BOLD_STROKE_DIVISOR = 36      # Smaller = thicker stroke (e.g., 32–42); 0 disables scaling stroke
+BOLD_EXTRA_STROKE = 1         # Extra px stroke (0 = none, 1 = bolder, 2 = heavy; keep small for loops)
 
 # ---------------------------------------------------------------------------
 # Fixed Template Copy & Layout Coordinates
@@ -44,12 +55,6 @@ WM_CENTER = (540, 625 + OY)
 WM_HEIGHT = 560
 WM_OPACITY = 0.24
 
-# Typography weights & stroke fallback
-TITLE_WEIGHT = 800
-QUOTE_WEIGHT = 750
-META_WEIGHT = 700
-FORCE_STROKE_FALLBACK = 1  # Extra px thickening if variable/bold font isn't active
-
 
 # ---------------------------------------------------------------------------
 # Font Loading, Shaping & Bold Support
@@ -60,12 +65,12 @@ def has_raqm() -> bool:
 
 
 @st.cache_resource
-def load_font_with_bold(size: int, weight: int = 700) -> tuple[ImageFont.FreeTypeFont, bool]:
+def load_font_with_bold(size: int, weight: int = 850) -> tuple[ImageFont.FreeTypeFont, bool]:
     """
-    Loads NotoSansKannada with true bold support:
-    1. Uses NotoSansKannada-Bold.ttf if available and weight >= 650.
+    Loads NotoSansKannada with strong bold support:
+    1. Uses NotoSansKannada-Bold.ttf if present for bold weights.
     2. Otherwise loads NotoSansKannada.ttf and inspects its variable axes dynamically
-       so single-axis ('wght') variable fonts don't fail on a 2-axis list.
+       so single-axis ('wght') variable fonts apply the requested weight cleanly.
     Returns (font_object, is_true_bold_applied).
     """
     font_path = FONT_BOLD if (weight >= 650 and FONT_BOLD.exists()) else FONT_REGULAR
@@ -85,7 +90,7 @@ def load_font_with_bold(size: int, weight: int = 700) -> tuple[ImageFont.FreeTyp
                 if tag in ("wght", "Weight"):
                     clamped = max(ax["minimum"], min(ax["maximum"], weight))
                     coords.append(clamped)
-                    if clamped >= 650:
+                    if clamped >= 700:
                         true_bold = True
                 else:
                     coords.append(ax["default"])
@@ -97,10 +102,20 @@ def load_font_with_bold(size: int, weight: int = 700) -> tuple[ImageFont.FreeTyp
 
 
 def get_stroke_width(requested_weight: int, true_bold: bool, font_size: int) -> int:
-    """Provide clean faux-bold stroke only when true bold font/axis isn't active."""
-    if requested_weight < 650 or true_bold:
+    """
+    Computes stroke width so text stays unmistakably bold and dark without
+    closing small Kannada loops/counters.
+    """
+    if requested_weight < 650:
         return 0
-    return max(FORCE_STROKE_FALLBACK, round(font_size / 42))
+
+    scaled = round(font_size / BOLD_STROKE_DIVISOR) if BOLD_STROKE_DIVISOR > 0 else 0
+    extra = max(0, BOLD_EXTRA_STROKE)
+
+    if true_bold:
+        # Even with variable weight set, a subtle stroke keeps thin Kannada curves punchy
+        return max(extra, scaled)
+    return max(1 + extra, scaled + extra)
 
 
 def normalize_kannada(text: str) -> str:
@@ -111,14 +126,25 @@ def normalize_kannada(text: str) -> str:
 # ---------------------------------------------------------------------------
 # Text Measurement & Wrapping
 # ---------------------------------------------------------------------------
-def measure_text_width(draw: ImageDraw.ImageDraw, text: str, f: ImageFont.FreeTypeFont, stroke_w: int = 0) -> float:
+def measure_text_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    f: ImageFont.FreeTypeFont,
+    stroke_w: int = 0,
+) -> float:
     if not text:
         return 0.0
     bbox = draw.textbbox((0, 0), text, font=f, stroke_width=stroke_w)
     return float(bbox[2] - bbox[0])
 
 
-def wrap_text(draw: ImageDraw.ImageDraw, text: str, f: ImageFont.FreeTypeFont, max_w: float, stroke_w: int = 0) -> list[str]:
+def wrap_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    f: ImageFont.FreeTypeFont,
+    max_w: float,
+    stroke_w: int = 0,
+) -> list[str]:
     """Word-wrap text using actual rendered bounding boxes (handles Kannada clusters safely)."""
     lines: list[str] = []
     for para in text.split("\n"):
@@ -145,8 +171,8 @@ def draw_centered_text(
     center_xy: tuple[float, float],
     text: str,
     size: int,
-    weight: int = 700,
-    fill: tuple[int, int, int] = BLK,
+    weight: int = 850,
+    fill: tuple[int, int, int] = INK_COLOR,
 ) -> None:
     """Draw single-line text centered cleanly via textbbox without clipping Kannada matras."""
     clean = normalize_kannada(text)
@@ -226,7 +252,7 @@ def art_layer() -> Image.Image:
     ink = ink.resize((int(ink.width * ratio), ART_HEIGHT), Image.LANCZOS)
     ink = ink.filter(ImageFilter.UnsharpMask(radius=1.2, percent=140, threshold=2))
     ink = ink.point(lambda v: min(255, int(v * 1.25 * ART_OPACITY)))
-    layer = Image.new("RGBA", ink.size, (10, 10, 10, 0))
+    layer = Image.new("RGBA", ink.size, (*INK_COLOR, 0))
     layer.putalpha(ink)
     return layer
 
@@ -260,10 +286,10 @@ def make_image(quote: str) -> Image.Image:
 
     d = ImageDraw.Draw(img)
 
-    # Header, Author & Footer with true bold weight
-    draw_centered_text(d, (CENTER_X, 148 + OY), TITLE, size=68, weight=TITLE_WEIGHT, fill=BLK)
-    draw_centered_text(d, (CENTER_X, AUTHOR_Y), AUTHOR, size=50, weight=META_WEIGHT, fill=BLK)
-    draw_centered_text(d, (CENTER_X, FOOTER_Y), FOOTER, size=44, weight=META_WEIGHT, fill=BLK)
+    # Header, Author & Footer with bold weight & deep black ink
+    draw_centered_text(d, (CENTER_X, 148 + OY), TITLE, size=68, weight=TITLE_WEIGHT, fill=INK_COLOR)
+    draw_centered_text(d, (CENTER_X, AUTHOR_Y), AUTHOR, size=50, weight=META_WEIGHT, fill=INK_COLOR)
+    draw_centered_text(d, (CENTER_X, FOOTER_Y), FOOTER, size=44, weight=META_WEIGHT, fill=INK_COLOR)
 
     # Decorative Border Bars
     for x0, y0, x1, y1 in [
@@ -296,7 +322,6 @@ def make_image(quote: str) -> Image.Image:
             lh = size * 1.60  # Extra breathing room for Kannada top/bottom matras
             lines = wrap_text(d, clean_quote, f, bw, stroke_w=sw)
 
-            # Ensure both total height AND widest single word fit inside QUOTE_BOX
             widest = max((measure_text_width(d, ln, f, sw) for ln in lines), default=0)
             if len(lines) * lh <= bh and widest <= bw:
                 chosen_font = f
@@ -325,9 +350,9 @@ def make_image(quote: str) -> Image.Image:
                     (x, y),
                     ln,
                     font=chosen_font,
-                    fill=BLK,
+                    fill=INK_COLOR,
                     stroke_width=chosen_sw,
-                    stroke_fill=BLK,
+                    stroke_fill=INK_COLOR,
                 )
             y_cursor += chosen_lh
 
