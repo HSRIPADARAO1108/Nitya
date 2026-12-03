@@ -2,6 +2,7 @@ import base64
 import datetime
 import io
 import math
+import re
 import unicodedata
 from pathlib import Path
 from urllib.parse import quote as urlquote
@@ -36,19 +37,18 @@ BOLD_STROKE_DIVISOR = 36      # Smaller = thicker stroke (e.g., 32–42); 0 disa
 BOLD_EXTRA_STROKE = 1         # Extra px stroke (0 = none, 1 = bolder, 2 = heavy; keep small for loops)
 
 # ---------------------------------------------------------------------------
-# Quote Alignment, Line Balance & Spacing Controls (Adjust here to fine-tune)
+# Quote Box, Line-Break & Spacing Controls (Adjust here to fine-tune)
 # ---------------------------------------------------------------------------
-QUOTE_BOX = (220, 345 + OY, 640, 560)  # (x, y, width, height) inside frame
-QUOTE_BOX_PAD_X = 16                   # Left/right inner breathing room inside QUOTE_BOX
-QUOTE_BOX_PAD_Y = 14                   # Top/bottom inner breathing room inside QUOTE_BOX
+QUOTE_BOX = (185, 340 + OY, 710, 575)  # Wider (x, y, width, height) inside frame
+QUOTE_BOX_PAD_X = 12                   # Inner horizontal padding inside QUOTE_BOX
+QUOTE_BOX_PAD_Y = 12                   # Inner vertical padding inside QUOTE_BOX
 QUOTE_OFFSET_X = 0                     # Fine horizontal shift in px (- is left, + is right)
-QUOTE_OFFSET_Y = -6                    # Fine vertical shift in px (- is up, + is down)
-QUOTE_MAX_FONT_SIZE = 92               # Starting font size before auto-fitting
-QUOTE_MIN_FONT_SIZE = 22               # Minimum font size before auto-fitting
-QUOTE_LINE_HEIGHT_MULT = 1.66          # Vertical spacing multiplier for Kannada matras
-BALANCE_LINES = True                   # Balance line widths instead of lopsided greedy breaks
-PREVENT_SINGLE_WORD_ORPHANS = True     # Avoid leaving 1 word alone on a wrapped line
-MIN_LAST_LINE_WORDS = 2                # Target minimum words on a wrapped trailing line
+QUOTE_OFFSET_Y = 0                     # Fine vertical shift in px (- is up, + is down)
+QUOTE_MAX_FONT_SIZE = 74               # Starting font size so long lines fit on 1 line
+QUOTE_MIN_FONT_SIZE = 20               # Floor font size when fitting long/many lines
+QUOTE_LINE_HEIGHT_MULT = 1.62          # Vertical line spacing for Kannada matras/ottaksharas
+RESPECT_EXPLICIT_NEWLINES = True       # Keep each '\n' line on its own line when it fits
+PRESERVE_SPACES = True                 # Keep intentional multiple spaces inside a line
 
 # ---------------------------------------------------------------------------
 # Fixed Template Copy & Layout Coordinates
@@ -137,7 +137,7 @@ def normalize_kannada(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Text Measurement, Balancing & Wrapping
+# Text Measurement & Exact-Line-Preserving Wrapping
 # ---------------------------------------------------------------------------
 def measure_text_width(
     draw: ImageDraw.ImageDraw,
@@ -151,152 +151,89 @@ def measure_text_width(
     return float(bbox[2] - bbox[0])
 
 
-def _greedy_wrap_words(
+def _split_line_preserving_spaces(
     draw: ImageDraw.ImageDraw,
-    words: list[str],
+    line_text: str,
     f: ImageFont.FreeTypeFont,
     max_w: float,
     stroke_w: int,
 ) -> list[str]:
-    lines: list[str] = []
+    """
+    Keeps `line_text` on a single line if it fits within `max_w` (preserving
+    multiple spaces). Only wraps if the line genuinely exceeds `max_w`.
+    """
+    if line_text == "":
+        return [""]
+
+    if measure_text_width(draw, line_text, f, stroke_w) <= max_w:
+        return [line_text]
+
+    # Split into alternating (word/non-space chunk, whitespace chunk) tokens
+    if PRESERVE_SPACES:
+        tokens = re.findall(r"\S+|\s+", line_text)
+    else:
+        tokens = line_text.split()
+        wrapped: list[str] = []
+        current = ""
+        for tok in tokens:
+            candidate = f"{current} {tok}".strip()
+            if measure_text_width(draw, candidate, f, stroke_w) <= max_w or not current:
+                current = candidate
+            else:
+                wrapped.append(current)
+                current = tok
+        if current:
+            wrapped.append(current)
+        return wrapped or [line_text]
+
+    wrapped_lines: list[str] = []
     current = ""
-    for word in words:
-        candidate = f"{current} {word}".strip()
+    pending_space = ""
+
+    for tok in tokens:
+        if tok.isspace():
+            if current:
+                pending_space += tok
+            continue
+
+        candidate = f"{current}{pending_space}{tok}"
         if measure_text_width(draw, candidate, f, stroke_w) <= max_w or not current:
             current = candidate
+            pending_space = ""
         else:
-            lines.append(current)
-            current = word
+            wrapped_lines.append(current.rstrip())
+            current = tok
+            pending_space = ""
+
     if current:
-        lines.append(current)
-    return lines
+        wrapped_lines.append(current.rstrip())
+
+    return wrapped_lines or [line_text]
 
 
-def _rebalance_orphans(
-    draw: ImageDraw.ImageDraw,
-    para_lines: list[str],
-    f: ImageFont.FreeTypeFont,
-    max_w: float,
-    stroke_w: int,
-) -> list[str]:
-    """Pulls a word from the preceding line when a wrapped line has only one word."""
-    if not PREVENT_SINGLE_WORD_ORPHANS or len(para_lines) < 2:
-        return para_lines
-
-    lines = list(para_lines)
-    for idx in range(1, len(lines)):
-        curr_words = lines[idx].split()
-        prev_words = lines[idx - 1].split()
-        if len(curr_words) == 1 and len(prev_words) >= MIN_LAST_LINE_WORDS + 1:
-            candidate_prev = " ".join(prev_words[:-1])
-            candidate_curr = f"{prev_words[-1]} {lines[idx]}".strip()
-            if (
-                measure_text_width(draw, candidate_prev, f, stroke_w) <= max_w
-                and measure_text_width(draw, candidate_curr, f, stroke_w) <= max_w
-            ):
-                lines[idx - 1] = candidate_prev
-                lines[idx] = candidate_curr
-    return lines
-
-
-def _balance_paragraph_lines(
-    draw: ImageDraw.ImageDraw,
-    words: list[str],
-    f: ImageFont.FreeTypeFont,
-    max_w: float,
-    stroke_w: int,
-) -> list[str]:
-    """
-    Balances wrapped lines for a single paragraph/line so adjacent lines have
-    more even visual widths and fewer awkward single-word or lopsided splits.
-    """
-    greedy = _rebalance_orphans(
-        draw,
-        _greedy_wrap_words(draw, words, f, max_w, stroke_w),
-        f,
-        max_w,
-        stroke_w,
-    )
-    if not BALANCE_LINES or len(words) <= 2:
-        return greedy
-
-    widths = [measure_text_width(draw, w, f, stroke_w) for w in words]
-    if any(w > max_w for w in widths):
-        return greedy
-
-    target_lines = len(greedy)
-    best_lines = greedy
-    best_score = float("inf")
-
-    # Search line counts from target_lines up to target_lines + 1 to find even widths
-    for k in range(target_lines, min(len(words), target_lines + 1) + 1):
-        avg_w = sum(widths) / k
-        # Dynamic programming over word indices for k lines
-        n = len(words)
-        dp = [[float("inf")] * (n + 1) for _ in range(k + 1)]
-        parent: list[list[int | None]] = [[None] * (n + 1) for _ in range(k + 1)]
-        dp[0][0] = 0.0
-
-        for line_idx in range(1, k + 1):
-            for end_idx in range(line_idx, n + 1):
-                for start_idx in range(line_idx - 1, end_idx):
-                    if dp[line_idx - 1][start_idx] == float("inf"):
-                        continue
-                    seg_text = " ".join(words[start_idx:end_idx])
-                    seg_w = measure_text_width(draw, seg_text, f, stroke_w)
-                    if seg_w > max_w:
-                        continue
-
-                    diff_penalty = ((seg_w - avg_w) / max(avg_w, 1.0)) ** 2
-                    seg_words = end_idx - start_idx
-                    orphan_penalty = 0.0
-                    if PREVENT_SINGLE_WORD_ORPHANS and seg_words == 1 and n > k:
-                        orphan_penalty = 2.5
-
-                    cost = dp[line_idx - 1][start_idx] + diff_penalty + orphan_penalty
-                    if cost < dp[line_idx][end_idx]:
-                        dp[line_idx][end_idx] = cost
-                        parent[line_idx][end_idx] = start_idx
-
-        if dp[k][n] < float("inf"):
-            reconstructed: list[str] = []
-            curr_end = n
-            for line_idx in range(k, 0, -1):
-                start = parent[line_idx][curr_end]
-                if start is None:
-                    reconstructed = []
-                    break
-                reconstructed.append(" ".join(words[start:curr_end]))
-                curr_end = start
-
-            if reconstructed and curr_end == 0:
-                reconstructed.reverse()
-                reconstructed = _rebalance_orphans(draw, reconstructed, f, max_w, stroke_w)
-                # Slight preference for fewer lines if width variance is very close
-                score = dp[k][n] + (0.15 * max(0, k - target_lines))
-                if score < best_score:
-                    best_score = score
-                    best_lines = reconstructed
-
-    return best_lines
-
-
-def wrap_text(
+def prepare_quote_lines(
     draw: ImageDraw.ImageDraw,
     text: str,
     f: ImageFont.FreeTypeFont,
     max_w: float,
     stroke_w: int = 0,
 ) -> list[str]:
-    """Wrap text using bounding-box width measurement and balanced line breaks."""
-    all_lines: list[str] = []
-    for para in text.split("\n"):
-        words = para.split()
-        if not words:
-            all_lines.append("")
-            continue
-        all_lines.extend(_balance_paragraph_lines(draw, words, f, max_w, stroke_w))
-    return all_lines
+    """
+    Honors explicit `\n` line breaks first so each entered line stays separate,
+    while only wrapping a line if it exceeds `max_w`.
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if RESPECT_EXPLICIT_NEWLINES:
+        raw_lines = normalized.split("\n")
+    else:
+        raw_lines = [" ".join(normalized.split())]
+
+    result: list[str] = []
+    for raw_line in raw_lines:
+        # Trim trailing spaces that would artificially inflate width, while keeping internal gaps
+        line_clean = raw_line.rstrip(" \t")
+        result.extend(_split_line_preserving_spaces(draw, line_clean, f, max_w, stroke_w))
+    return result
 
 
 def draw_centered_text(
@@ -438,7 +375,7 @@ def make_image(quote: str) -> Image.Image:
     quote_marks(img)
     compass(img, 1008, FOOTER_Y)
 
-    # Auto-fitted, balanced, and centered Daily Quote
+    # Auto-fitted Daily Quote preserving explicit lines & internal spaces
     d = ImageDraw.Draw(img)
     bx, by, bw, bh = QUOTE_BOX
     inner_x = bx + QUOTE_BOX_PAD_X + QUOTE_OFFSET_X
@@ -447,9 +384,9 @@ def make_image(quote: str) -> Image.Image:
     usable_h = max(120.0, bh - (2 * QUOTE_BOX_PAD_Y))
     box_center_x = inner_x + (usable_w / 2.0)
 
-    clean_quote = normalize_kannada(quote.strip())
+    clean_quote = normalize_kannada(quote.strip("\r\n"))
 
-    if clean_quote:
+    if clean_quote.strip():
         chosen_font = None
         chosen_lines: list[str] = []
         chosen_lh = 0.0
@@ -459,7 +396,7 @@ def make_image(quote: str) -> Image.Image:
             f, is_bold = load_font_with_bold(size, QUOTE_WEIGHT)
             sw = get_stroke_width(QUOTE_WEIGHT, is_bold, size)
             lh = size * QUOTE_LINE_HEIGHT_MULT
-            lines = wrap_text(d, clean_quote, f, usable_w, stroke_w=sw)
+            lines = prepare_quote_lines(d, clean_quote, f, usable_w, stroke_w=sw)
 
             widest = max((measure_text_width(d, ln, f, sw) for ln in lines), default=0)
             if len(lines) * lh <= usable_h and widest <= usable_w:
@@ -473,7 +410,7 @@ def make_image(quote: str) -> Image.Image:
             chosen_font, is_bold = load_font_with_bold(QUOTE_MIN_FONT_SIZE, QUOTE_WEIGHT)
             chosen_sw = get_stroke_width(QUOTE_WEIGHT, is_bold, QUOTE_MIN_FONT_SIZE)
             chosen_lh = QUOTE_MIN_FONT_SIZE * QUOTE_LINE_HEIGHT_MULT
-            chosen_lines = wrap_text(d, clean_quote, chosen_font, usable_w, stroke_w=chosen_sw)
+            chosen_lines = prepare_quote_lines(d, clean_quote, chosen_font, usable_w, stroke_w=chosen_sw)
 
         total_h = len(chosen_lines) * chosen_lh
         y_cursor = inner_y + max(0.0, (usable_h - total_h) / 2.0)
