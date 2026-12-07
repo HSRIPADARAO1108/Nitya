@@ -1,7 +1,6 @@
 import base64
 import datetime
 import io
-import json
 import math
 import re
 import unicodedata
@@ -19,7 +18,6 @@ HERE = Path(__file__).parent
 FONT_FILE = HERE / "NotoSansKannada.ttf"      # variable font: Weight 100-900
 ART = HERE / "shrine.jpeg"
 WATERMARK = HERE / "watermark.png"
-QUOTES_DB = HERE / "quotes.json"              # daily quotes (see note in the storage section)
 
 OY = 235
 W, H = 1080, 1227 + OY
@@ -64,7 +62,7 @@ CENTER_X = W / 2
 
 WM_CENTER = (540, 625 + OY)
 WM_HEIGHT = 560
-WM_OPACITY = 0.12             # lighter watermark = clearer text
+WM_OPACITY = 0.16             # watermark strength (lower = fainter, text clearer)
 
 
 # ---------------------------------------------------------------------------
@@ -365,30 +363,6 @@ def make_image(quote: str, keep_breaks: bool = False) -> Image.Image:
 
 
 # ---------------------------------------------------------------------------
-# Daily quote storage
-# NOTE: on Streamlit Community Cloud the disk is wiped on every reboot/redeploy, so
-# quotes.json is only a convenience. "Download image" is the permanent copy.
-# ---------------------------------------------------------------------------
-def load_quotes() -> dict:
-    try:
-        return json.loads(QUOTES_DB.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def save_quote(day: str, text: str) -> None:
-    try:
-        data = load_quotes()
-        if text.strip():
-            data[day] = text
-        else:
-            data.pop(day, None)
-        QUOTES_DB.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    except Exception:
-        pass
-
-
-# ---------------------------------------------------------------------------
 # Streamlit UI (mobile-friendly)
 # ---------------------------------------------------------------------------
 st.set_page_config(page_title="ನಿತ್ಯ ಸತ್ಯ", page_icon="🟡", layout="centered", initial_sidebar_state="collapsed")
@@ -423,19 +397,14 @@ if not has_raqm():
         "Make sure `packages.txt` has libraqm0, libharfbuzz0b, libfribidi0 and reboot the app."
     )
 
-day = st.date_input("📅 ದಿನಾಂಕ / Date", value=datetime.date.today())
-day_key = day.isoformat()
-
-if st.session_state.get("loaded_for") != day_key:
-    st.session_state.quote = load_quotes().get(day_key, "")
-    st.session_state.loaded_for = day_key
+if "quote" not in st.session_state:
+    st.session_state.quote = ""
     st.session_state.removed = 0
 
 with st.form("f", clear_on_submit=False):
     text = st.text_area(
         "ಇಂದಿನ ಸುವಿಚಾರ",
         value=st.session_state.quote,
-        key=f"ta_{day_key}",
         height=190,
         placeholder="ಇಲ್ಲಿ ಪೇಸ್ಟ್ ಮಾಡಿ ಅಥವಾ ಬರೆಯಿರಿ…",
         label_visibility="collapsed",
@@ -452,7 +421,6 @@ if ok:
     cleaned, removed = clean_text(text)
     st.session_state.quote = cleaned
     st.session_state.removed = removed
-    save_quote(day_key, cleaned)
 
 if st.session_state.get("removed"):
     st.caption(f"🧹 Removed {st.session_state.removed} hidden characters from the pasted text.")
@@ -463,7 +431,7 @@ st.image(img)
 buf = io.BytesIO()
 img.save(buf, format="PNG")
 png = buf.getvalue()
-fname = f"nitya-satya-{day_key}.png"
+fname = f"nitya-satya-{datetime.date.today()}.png"
 
 st.download_button("⬇ Download image", png, file_name=fname, mime="image/png")
 
