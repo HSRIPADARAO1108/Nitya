@@ -9,7 +9,7 @@ from urllib.parse import quote as urlquote
 
 import streamlit as st
 import streamlit.components.v1 as components
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat, features
 
 # ---------------------------------------------------------------------------
 # Paths & canvas
@@ -17,7 +17,22 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features
 HERE = Path(__file__).parent
 FONT_FILE = HERE / "NotoSansKannada.ttf"      # variable font: Weight 100-900
 ART = HERE / "shrine.jpeg"
-WATERMARK = HERE / "watermark (1).png"
+
+
+def find_watermark():
+    """Uses watermark.png if present, otherwise any file named watermark*.png/jpg/jpeg/webp
+    (so "watermark (1).png" or "watermark__1_.png" also works)."""
+    exact = HERE / "watermark.png"
+    if exact.exists():
+        return exact
+    for pat in ("watermark*.png", "watermark*.jpg", "watermark*.jpeg", "watermark*.webp"):
+        found = sorted(HERE.glob(pat))
+        if found:
+            return found[0]
+    return None
+
+
+WATERMARK = find_watermark()
 
 OY = 235
 W, H = 1080, 1227 + OY
@@ -307,7 +322,22 @@ def art_layer():
 
 @st.cache_resource
 def watermark_layer():
-    wm = Image.open(WATERMARK).convert("RGBA")
+    """Loads the logo. A logo on a white background is made transparent automatically and
+    keeps its own colour (blue)."""
+    src = Image.open(WATERMARK).convert("RGBA")
+    if src.getchannel("A").getextrema()[0] < 250:      # already has real transparency
+        wm = src
+    else:                                              # white background -> transparent
+        r, g, b = src.convert("RGB").split()
+        darkest = ImageChops.darker(ImageChops.darker(r, g), b)
+        alpha = ImageOps.invert(darkest).point(lambda v: 0 if v < 8 else min(255, int((v - 8) * 1.2)))
+        strong = alpha.point(lambda v: 255 if v > 200 else 0)
+        ink_rgb = tuple(
+            int(ImageStat.Stat(ch, mask=strong).mean[0]) if strong.getbbox() else 0
+            for ch in (r, g, b)
+        )
+        wm = Image.new("RGBA", src.size, (*ink_rgb, 255))
+        wm.putalpha(alpha)
     box = wm.getchannel("A").point(lambda v: 255 if v > 10 else 0).getbbox()
     if box:
         wm = wm.crop(box)
@@ -327,7 +357,7 @@ def make_image(quote: str, keep_breaks: bool = False) -> Image.Image:
     if ART.exists():
         a = art_layer()
         img.paste(a, (ART_CENTER[0] - a.width // 2, ART_CENTER[1] - a.height // 2), a)
-    if WATERMARK.exists():
+    if WATERMARK is not None:
         wm = watermark_layer()
         img.paste(wm, (WM_CENTER[0] - wm.width // 2, WM_CENTER[1] - wm.height // 2), wm)
 
