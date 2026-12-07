@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features
 HERE = Path(__file__).parent
 FONT_FILE = HERE / "NotoSansKannada.ttf"      # variable font: Weight 100-900
 ART = HERE / "shrine.jpeg"
-WATERMARK = HERE / "watermark.png"
+WATERMARK = HERE / "watermark(1).png"
 
 OY = 235
 W, H = 1080, 1227 + OY
